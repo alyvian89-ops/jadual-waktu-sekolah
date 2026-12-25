@@ -1,0 +1,26 @@
+{
+  "name": "Dashboard Utama Jadual Waktu Sekolah (KSSR, KP2027 & RPM)",
+  "short_name": "Jadual Waktu",
+  "description": "Portal rasmi penyusunan jadual waktu sekolah KSSR Semakan 2017, KP2027 & RPM — 100% Mod Offline dengan Auto-Segerak Google Sheets.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "ms-MY",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
