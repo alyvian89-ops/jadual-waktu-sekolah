@@ -2990,6 +2990,16 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
       showToast('Semua sekatan masa (X) bagi guru ini dikosongkan.', 'info');
     };
 
+    function isDayPeriodsContiguous(periodIndices, recessAfter) {
+      if (!periodIndices || periodIndices.length <= 1) return true;
+      const sorted = [...periodIndices].sort((a, b) => a - b);
+      for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i] !== sorted[i - 1] + 1) return false;
+        if (sorted[i - 1] < recessAfter && sorted[i] >= recessAfter) return false;
+      }
+      return true;
+    }
+
     function runScheduleDiagnostics(schedObj = state.schedule) {
       const clashes = detectAllClashes();
       const unplacedList = [];
@@ -2997,10 +3007,11 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
       const capacityWarnings = [];
       const kokuPagi = state.kokuSession === 'pagi';
 
-      // 1. Semak slot belum dimuatkan & pematuhan corak pecahan hari bagi setiap kelas
+      // 1. Semak slot belum dimuatkan, corak hari & kesambungan blok berdekatan bagi setiap kelas
       state.classes.forEach(cls => {
         const cfg = getClassTimeConfig(cls);
         const subjDayCounts = {};
+        const subjDayPeriods = {};
         const subjWeights = {};
         let classNonExtTarget = 0;
 
@@ -3013,11 +3024,15 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
             const w = getSubjectSlotWeight(cfg, p, d, sObj);
             subjWeights[cell.subjectId] = (subjWeights[cell.subjectId] || 0) + w;
             if (!subjDayCounts[cell.subjectId]) subjDayCounts[cell.subjectId] = [0, 0, 0, 0, 0];
+            if (!subjDayPeriods[cell.subjectId]) subjDayPeriods[cell.subjectId] = [[], [], [], [], []];
             subjDayCounts[cell.subjectId][d] += 1;
+            subjDayPeriods[cell.subjectId][d].push(p);
             if (cell.parallelSubjectId) {
               subjWeights[cell.parallelSubjectId] = (subjWeights[cell.parallelSubjectId] || 0) + w;
               if (!subjDayCounts[cell.parallelSubjectId]) subjDayCounts[cell.parallelSubjectId] = [0, 0, 0, 0, 0];
+              if (!subjDayPeriods[cell.parallelSubjectId]) subjDayPeriods[cell.parallelSubjectId] = [[], [], [], [], []];
               subjDayCounts[cell.parallelSubjectId][d] += 1;
+              subjDayPeriods[cell.parallelSubjectId][d].push(p);
             }
           }
         }
@@ -3043,12 +3058,14 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           if (pat && pat.length > 0 && Math.abs(actual - target) < 0.05) {
             const actualDist = (subjDayCounts[subj.id] || [0, 0, 0, 0, 0]).filter(x => x > 0).sort((a, b) => b - a);
             const expectedDist = [...pat].sort((a, b) => b - a);
-            if (actualDist.join('+') !== expectedDist.join('+')) {
+            const dayPeriodLists = subjDayPeriods[subj.id] || [[], [], [], [], []];
+            const allDaysContiguous = dayPeriodLists.every(pList => isDayPeriodsContiguous(pList, cfg.recessAfter));
+            if (actualDist.join('+') !== expectedDist.join('+') || !allDaysContiguous) {
               patternMismatches.push({
                 className: cls.name,
                 subjectCode: subj.code,
                 expected: expectedDist.join('+'),
-                actual: actualDist.join('+') || '-'
+                actual: (actualDist.join('+') || '-') + (allDaysContiguous ? '' : ' (terpisah)')
               });
             }
           }
@@ -3061,10 +3078,10 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
         for (let d = 0; d < 5; d++) {
           const lim = getClassDismissalPeriodLimit(cls, d);
           classCap += lim;
-          if (isY1 && cfg.pkEnabled) classCap -= 0.5; // W5 PK = 0.5 waktu
+          if (isY1 && cfg.pkEnabled) classCap -= 0.5;
         }
-        if (isT2) classCap += 2; // Rabu W11-W12 Tahap 2 dibuka untuk subjek (kedua-dua sesi)
-        if (kokuPagi && isT2) classCap -= 2; // KOKU ambil W1-W2 Rabu
+        if (isT2) classCap += 2;
+        if (kokuPagi && isT2) classCap -= 2;
         if (classNonExtTarget > classCap + 0.05) {
           capacityWarnings.push(`Kelas ${cls.name}: sasaran subjek (${formatNum(classNonExtTarget)} wkt) melebihi kapasiti slot mingguan (${formatNum(classCap)} wkt).`);
         }
@@ -3117,7 +3134,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
         if ((teacherPjLoad[t.id] || 0) > 20) {
           capacityWarnings.push(`${t.name} (${t.code}): jumlah PJ (${teacherPjLoad[t.id]} wkt) tinggi untuk slot sebelum rehat — pertimbangkan agihan guru PJ tambahan.`);
         }
-        // Kira hari keletihan (>4 waktu mengajar berturut-turut tanpa rehat/lapang)
         for (let d = 0; d < 5; d++) {
           const sess = getTeacherSessionsOnDay(d, t.id, schedObj);
           let run = 1;
@@ -3155,8 +3171,8 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
 
     function autoGenerateSchedule(silent = false, markModified = true) {
       const startTs = Date.now();
-      const MAX_ATTEMPTS = 60;
-      const TIME_BUDGET_MS = 1600;
+      const MAX_ATTEMPTS = 90;
+      const TIME_BUDGET_MS = 2200;
       let bestSched = null;
       let bestUnplaced = Infinity;
       let bestPatternViol = Infinity;
@@ -3185,7 +3201,7 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
       normalizeCombinedClasses();
 
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        if (attempt >= 8 && (Date.now() - startTs) > TIME_BUDGET_MS) break;
+        if (attempt >= 10 && (Date.now() - startTs) > TIME_BUDGET_MS) break;
 
         const newSched = {};
         for (let d = 0; d < 5; d++) newSched[d] = {};
@@ -3234,7 +3250,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           const arr = teacherIntervals[d][tId];
           if (!arr || !arr.length) return 0;
           let consec = 0;
-          // Count chain directly before startMin
           let curStart = startMin;
           for (let step = 0; step < 6; step++) {
             const prev = arr.find(x => x.endMin === curStart);
@@ -3242,7 +3257,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
             consec++;
             curStart = prev.startMin;
           }
-          // Count chain directly after endMin
           let curEnd = endMin;
           for (let step = 0; step < 6; step++) {
             const next = arr.find(x => x.startMin === curEnd);
@@ -3331,9 +3345,8 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           });
         }
 
-        // 3. Jadualkan Gabung Kelas dengan penskoran pintar (LCV + sebaran hari)
+        // 3. Jadualkan Gabung Kelas dengan penskoran pintar (LCV + sebaran hari + blok berdekatan)
         let unplacedCount = 0;
-        let patternViolations = 0;
 
         const sortedCombined = [...state.combinedClasses].sort((a, b) => {
           const sA = getSubject(a.subjectId);
@@ -3357,11 +3370,12 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           const cmbSingleDaily = isSinglePeriodDailySubject(cmbSubj);
           const cmbAvoidId = getAvoidSameDaySubjectId(cmbSubj);
 
-          const tryPlaceCombined = (blockSize, maxPerDay, avoidSameDay = true) => {
+          const tryPlaceCombined = (blockSize, maxPerDay, avoidSameDay = true, strictFreshDay = false) => {
             let bestCand = null;
             for (let d = 0; d < 5; d++) {
               if (remaining < blockSize) break;
               const maxDayExisting = Math.max(...validClasses.map(cObj => countSubjectOnDay(d, cObj.id, cmb.subjectId)));
+              if (strictFreshDay && maxDayExisting > 0) continue;
               if (maxDayExisting + blockSize > maxPerDay) continue;
               if (avoidSameDay && cmbAvoidId && validClasses.some(cObj => countSubjectOnDay(d, cObj.id, cmbAvoidId) > 0)) continue;
               const refCls = validClasses[0];
@@ -3369,8 +3383,7 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
               const pCount = refCfg.periodsPerDay[d] || 0;
 
               for (let p = 0; p <= pCount - blockSize; p++) {
-                const maxHalfCmb = Math.max(refCfg.recessAfter, pCount - refCfg.recessAfter);
-                if (blockSize >= 2 && blockSize <= maxHalfCmb && p < refCfg.recessAfter && (p + blockSize) > refCfg.recessAfter) continue;
+                if (blockSize >= 2 && p < refCfg.recessAfter && (p + blockSize) > refCfg.recessAfter) continue;
                 let ok = true;
                 const matchedSlots = [];
                 for (let k = 0; k < blockSize; k++) {
@@ -3439,8 +3452,7 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           if (cmbPatBlocks && cmbPatBlocks.length > 0) {
             cmbPatBlocks.forEach(blk => {
               if (remaining >= blk) {
-                const ok = tryPlaceCombined(blk, blk, true) || tryPlaceCombined(blk, blk, false);
-                if (!ok) patternViolations++;
+                tryPlaceCombined(blk, blk, true, true) || tryPlaceCombined(blk, blk, false, true);
               }
             });
             let guard = 0;
@@ -3458,7 +3470,7 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
             let guard = 0;
             while (remaining >= 2 && guard < 10) {
               guard++;
-              if (!tryPlaceCombined(2, 2, true)) break;
+              if (!tryPlaceCombined(2, 2, true, true)) break;
             }
             if (remaining === 1) tryPlaceCombined(1, 2, true);
           } else {
@@ -3497,7 +3509,8 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
               parallelSubjectId: parallelChild ? parallelChild.id : null,
               parallelTeacherId,
               remaining: rem,
-              patternBlocks
+              patternBlocks,
+              isStrictPattern: Boolean(patternBlocks && patternBlocks.length > 0)
             });
           });
         });
@@ -3508,21 +3521,27 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           taskTeacherIds(tk).forEach(tid => { teacherReq[tid] = (teacherReq[tid] || 0) + tk.remaining; });
         });
 
+        // Keutamaan MRV Pakar: utamakan PJ (sebelum rehat), blok corak ketat 3-waktu (3+2+2 dll.), selari, & guru paling sibuk
+        // Subjek mod "Auto" diletakkan selepas corak ketat supaya fleksibel mengisi ruang berdekatan atau berpisah
         const getTaskScarcity = (tk) => {
           const sObj = getSubject(tk.subjectId);
           let sc = 0;
-          if (isMustBeforeRecessSubject(sObj)) sc += 500;
-          if (tk.parallelSubjectId) sc += 320;
-          if (tk.patternBlocks && tk.patternBlocks.length >= 4) sc += 260 + tk.patternBlocks.length * 25;
-          else if (tk.patternBlocks && tk.patternBlocks.length > 0) sc += 140 + (tk.patternBlocks[0] || 0) * 20;
-          if (Number(tk.cls.year) === 1) sc += 60;
+          if (isMustBeforeRecessSubject(sObj)) sc += 680;
+          if (tk.parallelSubjectId) sc += 540;
+          if (tk.isStrictPattern) {
+            const maxBlk = Math.max(...tk.patternBlocks);
+            if (maxBlk >= 3) sc += 640 + maxBlk * 40 + tk.patternBlocks.length * 25;
+            else if (maxBlk === 2) sc += 520 + tk.patternBlocks.length * 28;
+            else sc += 240 + tk.patternBlocks.length * 20;
+          }
+          if (Number(tk.cls.year) === 1) sc += 65;
           const tIds = taskTeacherIds(tk);
           tIds.forEach(tid => {
             const avail = Math.max(4, 48 - (teacherBlockedCount[tid] || 0));
-            sc += ((teacherReq[tid] || 0) / avail) * 180 + (teacherBlockedCount[tid] || 0) * 4;
+            sc += ((teacherReq[tid] || 0) / avail) * 185 + (teacherBlockedCount[tid] || 0) * 4;
           });
           sc += tk.remaining * 6;
-          if (attempt > 0) sc += Math.random() * 28;
+          if (attempt > 0) sc += Math.random() * (attempt < 20 ? 22 : 45);
           return sc;
         };
 
@@ -3548,19 +3567,22 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           const dayCnt = countSubjectOnDay(d, tk.classId, tk.subjectId);
 
           // 1. Sebaran hari (elak subjek sama bertimbun pada hari sama)
-          let sc = dayCnt === 0 ? 40 : -30 * dayCnt;
+          let sc = dayCnt === 0 ? 45 : -35 * dayCnt;
 
-          // 2. Anti-fragmentasi: elak memecahkan blok 2-waktu kosong dengan subjek 1-waktu
+          // 2. Anti-fragmentasi: kemaskan susunan blok 3-waktu & 2-waktu dari tepi blok/rehat
           const leftSameHalf = p > 0 && p !== cfg.recessAfter;
           const rightSameHalf = (p + blockSize) < pCount && (p + blockSize) !== cfg.recessAfter;
           const leftEmpty = leftSameHalf && !getNew(d, p - 1, tk.classId) && isSlotAllowedForAutoSubject(tk.cls, d, p - 1, getIv(tk.cls, d, p - 1), subjObj);
           const rightEmpty = rightSameHalf && !getNew(d, p + blockSize, tk.classId) && isSlotAllowedForAutoSubject(tk.cls, d, p + blockSize, getIv(tk.cls, d, p + blockSize), subjObj);
           if (blockSize === 1) {
-            if (leftEmpty && rightEmpty) sc -= 18;
-            else if (!leftEmpty && !rightEmpty) sc += 16; // Mengisi lubang tunggal dengan sempurna
+            if (leftEmpty && rightEmpty) sc -= 20;
+            else if (!leftEmpty && !rightEmpty) sc += 18;
             else sc += 8;
+          } else if (blockSize >= 3) {
+            if (!leftEmpty || !rightEmpty) sc += 14;
+            if (p === 0 || p === 1 || p === cfg.recessAfter) sc += 8;
           } else {
-            if (!leftEmpty || !rightEmpty) sc += 8;
+            if (!leftEmpty || !rightEmpty) sc += 10;
           }
 
           // 3. Kualiti pedagogi masa (subjek teras lebih awal, elektif/seni fleksibel petang)
@@ -3590,7 +3612,7 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           return sc;
         };
 
-        const placeBlock = (tk, blockSize, maxPerDay, avoidSameDay = true, slotMode = 'regular') => {
+        const placeBlock = (tk, blockSize, maxPerDay, avoidSameDay = true, slotMode = 'regular', strictFreshDay = false) => {
           const cfg = getClassTimeConfig(tk.cls);
           const tIds = taskTeacherIds(tk);
           const subjObj = getSubject(tk.subjectId);
@@ -3598,13 +3620,15 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
 
           let best = null;
           for (let d = 0; d < 5; d++) {
-            if (countSubjectOnDay(d, tk.classId, tk.subjectId) + blockSize > maxPerDay) continue;
+            const existingOnDay = countSubjectOnDay(d, tk.classId, tk.subjectId);
+            if (strictFreshDay && existingOnDay > 0) continue;
+            if (existingOnDay + blockSize > maxPerDay) continue;
             if (avoidId && countSubjectOnDay(d, tk.classId, avoidId) > 0) continue;
             const pCount = cfg.periodsPerDay[d] || 0;
-            const maxHalf = Math.max(cfg.recessAfter, pCount - cfg.recessAfter);
 
             for (let p = 0; p <= pCount - blockSize; p++) {
-              if (blockSize >= 2 && blockSize <= maxHalf && p < cfg.recessAfter && (p + blockSize) > cfg.recessAfter) continue;
+              // Blok >= 2 waktu MESTI berdekatan dalam separuh hari yang sama (tidak merentas waktu rehat)
+              if (blockSize >= 2 && p < cfg.recessAfter && (p + blockSize) > cfg.recessAfter) continue;
               let ok = true;
               for (let k = 0; k < blockSize; k++) {
                 const iv = getIv(tk.cls, d, p + k);
@@ -3649,6 +3673,8 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
             if (!t2Ids.has(tk.classId) || tk.remaining <= 0) return false;
             const sObj = getSubject(tk.subjectId);
             if (!sObj || sObj.code === 'TSM' || isMustBeforeRecessSubject(sObj) || isDoubleBlockThreeDaySubject(sObj)) return false;
+            // Jika subjek ada corak ketat tanpa blok 1-waktu (cth 3+2+2), jangan ambil slot tunggal Rabu W11/W12
+            if (tk.isStrictPattern && !tk.patternBlocks.includes(1)) return false;
             const hasSinglePat = Array.isArray(tk.patternBlocks) && tk.patternBlocks.includes(1);
             const isElective = !coreSetWed.has((sObj.code || '').toUpperCase());
             return tk.remaining === 1 || isSinglePeriodDailySubject(sObj) || hasSinglePat || (isElective && tk.remaining <= 2);
@@ -3678,74 +3704,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           });
         }
 
-        // Fasa 4A: Blok berturut mengikut corak pecahan per tahap atau lalai pintar
-        tasks.forEach(tk => {
-          const sObj = getSubject(tk.subjectId);
-          const mode = sObj?.code === 'TSM' ? 'extended' : 'regular';
-          if (tk.patternBlocks && tk.patternBlocks.length > 0) {
-            const unplacedBlks = [];
-            tk.patternBlocks.forEach(blk => {
-              if (tk.remaining >= blk) {
-                const ok = placeBlock(tk, blk, blk, true, mode) || placeBlock(tk, blk, blk, false, mode);
-                if (!ok) unplacedBlks.push(blk);
-              }
-            });
-            tk.unplacedPatternBlocks = unplacedBlks;
-            return;
-          }
-          if (sObj?.code === 'TSM') {
-            if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'extended');
-            return;
-          }
-          if (isSinglePeriodDailySubject(sObj)) return;
-          if (isDoubleBlockThreeDaySubject(sObj)) {
-            const doubleCount = Math.floor(tk.remaining / 2);
-            for (let i = 0; i < doubleCount; i++) {
-              if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'regular');
-            }
-            return;
-          }
-          const doubleCount = tk.remaining >= 8 ? 3 : (tk.remaining >= 4 ? 2 : (tk.remaining >= 2 ? 1 : 0));
-          for (let i = 0; i < doubleCount; i++) {
-            if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'regular');
-          }
-        });
-
-        // Fasa 4B: Baki waktu tunggal & pelonggaran terkawal
-        tasks.forEach(tk => {
-          const sObj = getSubject(tk.subjectId);
-          const mode = sObj?.code === 'TSM' ? 'extended' : 'regular';
-          if (tk.patternBlocks && tk.patternBlocks.length > 0) {
-            const stillUnplacedBlks = [];
-            (tk.unplacedPatternBlocks || []).forEach(blk => {
-              if (tk.remaining >= blk) {
-                const ok = placeBlock(tk, blk, blk, false, mode) || placeBlock(tk, blk, Math.max(blk * 2, 4), false, mode);
-                if (!ok) { stillUnplacedBlks.push(blk); patternViolations++; }
-              }
-            });
-            tk.unplacedPatternBlocks = stillUnplacedBlks;
-            // Cuba baiki blok corak menerusi pertukaran sebelum dipecahkan kepada 1 waktu
-            return;
-          }
-          if (sObj?.code === 'TSM') {
-            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 2, true, 'extended')) break; }
-            return;
-          }
-          if (isSinglePeriodDailySubject(sObj)) {
-            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, true, 'regular')) break; }
-            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, false, 'regular')) break; }
-            return;
-          }
-          if (isDoubleBlockThreeDaySubject(sObj)) {
-            while (tk.remaining >= 2) { if (!placeBlock(tk, 2, 2, true, 'regular')) break; }
-            if (tk.remaining === 1) placeBlock(tk, 1, 2, true, 'regular');
-            return;
-          }
-          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 2, true, 'regular')) break; }
-          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 3, true, 'regular')) break; }
-          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 6, true, 'regular')) break; }
-        });
-
         // Helper: semak sama ada sel di (d, p, cId) boleh dialihkan dengan selamat
         const isCellMovable = (cls, d, p, cell) => {
           if (!cell || cell.combinedId) return false;
@@ -3755,7 +3713,9 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           return true;
         };
 
-        // Helper: cari blok contiguous (1 atau 2 waktu) milik subjek sama bermula atau merangkumi (d, p)
+        // Helper: cari keseluruhan blok berdekatan (1, 2, 3, atau lebih waktu) milik subjek sama
+        // Subjek corak ketat (cth 3+2+2) & PI/PM digerakkan sebagai SATU blok utuh tanpa dipecahkan!
+        // Subjek mod Auto boleh digerakkan secara tunggal (fleksibel) untuk memberi laluan.
         const getContiguousBlock = (cls, d, p) => {
           const cell = getNew(d, p, cls.id);
           if (!isCellMovable(cls, d, p, cell)) return null;
@@ -3763,36 +3723,57 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           const pCount = cfg.periodsPerDay[d] || 0;
           const sObj = getSubject(cell.subjectId);
           const pat = getSubjectPatternForClass(sObj, cls);
-          const mustKeepDouble = isDoubleBlockThreeDaySubject(sObj) || (pat && pat.some(b => b >= 2));
-          if (!mustKeepDouble) return { startP: p, size: 1, cell, subj: sObj };
-          // Jika ahli blok 2-waktu berturut, gerakkan kedua-duanya bersama
-          if (p > 0 && p !== cfg.recessAfter && getNew(d, p - 1, cls.id)?.subjectId === cell.subjectId && isCellMovable(cls, d, p - 1, getNew(d, p - 1, cls.id))) {
-            return { startP: p - 1, size: 2, cell, subj: sObj };
+          const mustKeepContiguous = isDoubleBlockThreeDaySubject(sObj) || Boolean(pat && pat.some(b => b >= 2));
+          if (!mustKeepContiguous) return { startP: p, size: 1, cell, subj: sObj, isStrict: false };
+
+          let startP = p;
+          while (startP > 0 && startP !== cfg.recessAfter) {
+            const prevCell = getNew(d, startP - 1, cls.id);
+            if (prevCell?.subjectId === cell.subjectId && isCellMovable(cls, d, startP - 1, prevCell)) startP--;
+            else break;
           }
-          if (p + 1 < pCount && (p + 1) !== cfg.recessAfter && getNew(d, p + 1, cls.id)?.subjectId === cell.subjectId && isCellMovable(cls, d, p + 1, getNew(d, p + 1, cls.id))) {
-            return { startP: p, size: 2, cell, subj: sObj };
+          let endP = p;
+          while (endP + 1 < pCount && (endP + 1) !== cfg.recessAfter) {
+            const nextCell = getNew(d, endP + 1, cls.id);
+            if (nextCell?.subjectId === cell.subjectId && isCellMovable(cls, d, endP + 1, nextCell)) endP++;
+            else break;
           }
-          return { startP: p, size: 1, cell, subj: sObj };
+          return { startP, size: endP - startP + 1, cell, subj: sObj, isStrict: true };
         };
 
-        // Helper: cuba pindahkan blok (cObj, dFrom, startP, size) ke slot kosong lain (dTo, pTo) dalam kelas sama
+        const applyMoveBlock = (cObj, dFrom, startP, size, dTo, pTo, cell) => {
+          const cTids = getCellTeacherIds(cell);
+          for (let k = 0; k < size; k++) {
+            const oldIv = getIv(cObj, dFrom, startP + k);
+            cTids.forEach(tid => removeTeacherIv(dFrom, tid, oldIv.startMin, oldIv.endMin, cObj.id));
+            setNew(dFrom, startP + k, cObj.id, null);
+          }
+          for (let k = 0; k < size; k++) {
+            const newIv = getIv(cObj, dTo, pTo + k);
+            setNew(dTo, pTo + k, cObj.id, cell);
+            cTids.forEach(tid => addTeacherIv(dTo, tid, newIv.startMin, newIv.endMin, cObj.id));
+          }
+        };
+
+        // Helper: cuba pindahkan blok (1, 2, atau 3+ waktu) ke slot kosong lain dalam kelas sama (pulangkan rekod pindah untuk rollback)
         const tryRelocateBlockInClass = (cObj, dFrom, startP, size, cell, subjObj, forbidDay = -1, forbidStartMin = -1, forbidEndMin = -1) => {
           const cfg = getClassTimeConfig(cObj);
           const cTids = getCellTeacherIds(cell);
           const isSingle = isSinglePeriodDailySubject(subjObj);
           const avoidId = getAvoidSameDaySubjectId(subjObj);
           const isExtSubj = subjObj?.code === 'TSM';
+          const pat = getSubjectPatternForClass(subjObj, cObj);
+          const strictDistinctDay = isDoubleBlockThreeDaySubject(subjObj) || Boolean(pat && pat.length > 0);
 
           for (let dTo = 0; dTo < 5; dTo++) {
             if (isSingle && dTo !== dFrom && countSubjectOnDay(dTo, cObj.id, cell.subjectId) >= 1) continue;
             if (avoidId && dTo !== dFrom && countSubjectOnDay(dTo, cObj.id, avoidId) > 0) continue;
-            if (size >= 2 && dTo !== dFrom && countSubjectOnDay(dTo, cObj.id, cell.subjectId) > 0) continue;
+            if ((size >= 2 || strictDistinctDay) && dTo !== dFrom && countSubjectOnDay(dTo, cObj.id, cell.subjectId) > 0) continue;
             const pCount = cfg.periodsPerDay[dTo] || 0;
-            const maxHalf = Math.max(cfg.recessAfter, pCount - cfg.recessAfter);
 
             for (let pTo = 0; pTo <= pCount - size; pTo++) {
               if (dTo === dFrom && pTo === startP) continue;
-              if (size >= 2 && size <= maxHalf && pTo < cfg.recessAfter && (pTo + size) > cfg.recessAfter) continue;
+              if (size >= 2 && pTo < cfg.recessAfter && (pTo + size) > cfg.recessAfter) continue;
               let ok = true;
               for (let k = 0; k < size; k++) {
                 const iv = getIv(cObj, dTo, pTo + k);
@@ -3806,42 +3787,40 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
                 if (cTids.some(tid => teacherBusyAtIv(dTo, tid, iv.startMin, iv.endMin))) { ok = false; break; }
               }
               if (ok) {
-                // Laksanakan pemindahan
-                for (let k = 0; k < size; k++) {
-                  const oldIv = getIv(cObj, dFrom, startP + k);
-                  cTids.forEach(tid => removeTeacherIv(dFrom, tid, oldIv.startMin, oldIv.endMin, cObj.id));
-                  setNew(dFrom, startP + k, cObj.id, null);
-                }
-                for (let k = 0; k < size; k++) {
-                  const newIv = getIv(cObj, dTo, pTo + k);
-                  setNew(dTo, pTo + k, cObj.id, cell);
-                  cTids.forEach(tid => addTeacherIv(dTo, tid, newIv.startMin, newIv.endMin, cObj.id));
-                }
-                return true;
+                applyMoveBlock(cObj, dFrom, startP, size, dTo, pTo, cell);
+                return { cObj, dFrom, startP, size, dTo, pTo, cell };
               }
             }
           }
-          return false;
+          return null;
         };
 
-        // Fasa 5A & 5B: Pembaikan Pakar (Block-Aware Same-Class Swap + Cross-Class Ejection / Kempe Reroute)
-        const repairTaskBlock = (tk, blockSize) => {
+        const rollbackMoves = (moves) => {
+          for (let i = moves.length - 1; i >= 0; i--) {
+            const m = moves[i];
+            applyMoveBlock(m.cObj, m.dTo, m.pTo, m.size, m.dFrom, m.startP, m.cell);
+          }
+        };
+
+        // Fasa 5A & 5B: Pembaikan Pakar Berbilang Blok (Sokong 1, 2 & 3-waktu berdekatan + Rollback Atomik)
+        const repairTaskBlock = (tk, blockSize, requireFreshDay = false) => {
           const cfg = getClassTimeConfig(tk.cls);
           const tkSubj = getSubject(tk.subjectId);
           const tkTids = taskTeacherIds(tk);
           const isExtSubj = tkSubj?.code === 'TSM';
           const avoidId = getAvoidSameDaySubjectId(tkSubj);
 
-          // 5A: Cross-Class Ejection (slot kosong di kelas sendiri, tetapi guru sibuk di kelas lain -> alih kelas lain dahulu)
+          // 5A: Cross-Class Ejection (slot kosong di kelas sendiri, tetapi guru sibuk di kelas lain -> alih hingga 2 blok penghalang)
           for (let d = 0; d < 5; d++) {
-            if (isSinglePeriodDailySubject(tkSubj) && countSubjectOnDay(d, tk.classId, tk.subjectId) >= 1) continue;
+            const curDayCnt = countSubjectOnDay(d, tk.classId, tk.subjectId);
+            if (requireFreshDay && curDayCnt > 0) continue;
+            if (isSinglePeriodDailySubject(tkSubj) && curDayCnt >= 1) continue;
             if (avoidId && countSubjectOnDay(d, tk.classId, avoidId) > 0) continue;
-            if (blockSize >= 2 && countSubjectOnDay(d, tk.classId, tk.subjectId) > 0) continue;
+            if (blockSize >= 2 && curDayCnt > 0) continue;
             const pCount = cfg.periodsPerDay[d] || 0;
-            const maxHalf = Math.max(cfg.recessAfter, pCount - cfg.recessAfter);
 
             for (let p = 0; p <= pCount - blockSize; p++) {
-              if (blockSize >= 2 && blockSize <= maxHalf && p < cfg.recessAfter && (p + blockSize) > cfg.recessAfter) continue;
+              if (blockSize >= 2 && p < cfg.recessAfter && (p + blockSize) > cfg.recessAfter) continue;
               let slotValid = true;
               const blockers = [];
               for (let k = 0; k < blockSize; k++) {
@@ -3859,24 +3838,35 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
               }
               if (!slotValid || blockers.length === 0) continue;
 
-              // Hadkan ejection kepada 1 kelas penghalang unik supaya pantas & atomik
-              const uniqueClasses = [...new Set(blockers.map(b => b.classId))];
-              if (uniqueClasses.length !== 1) continue;
-              const otherCls = getClass(uniqueClasses[0]);
-              if (!otherCls || otherCls.id === tk.classId) continue;
-
-              // Cari indeks slot pada otherCls yang bertindih
-              const otherSlots = ivCache[getClassProfileKey(otherCls)][d];
               const blkStartMin = getIv(tk.cls, d, p).startMin;
               const blkEndMin = getIv(tk.cls, d, p + blockSize - 1).endMin;
-              const hitP = otherSlots.findIndex(iv => intervalsOverlap(iv.startMin, iv.endMin, blkStartMin, blkEndMin));
-              if (hitP === -1) continue;
-              const otherBlk = getContiguousBlock(otherCls, d, hitP);
-              if (!otherBlk) continue;
+              const uniqueBlockMap = new Map();
+              let allBlockersMovable = true;
+              for (const b of blockers) {
+                const otherCls = getClass(b.classId);
+                if (!otherCls || otherCls.id === tk.classId) { allBlockersMovable = false; break; }
+                const otherSlots = ivCache[getClassProfileKey(otherCls)][d];
+                for (let op = 0; op < otherSlots.length; op++) {
+                  const oiv = otherSlots[op];
+                  if (intervalsOverlap(oiv.startMin, oiv.endMin, b.startMin, b.endMin)) {
+                    const ob = getContiguousBlock(otherCls, d, op);
+                    if (!ob) { allBlockersMovable = false; break; }
+                    uniqueBlockMap.set(`${otherCls.id}|${ob.startP}`, { cls: otherCls, blk: ob });
+                  }
+                }
+                if (!allBlockersMovable) break;
+              }
+              const blocksToEject = [...uniqueBlockMap.values()];
+              if (!allBlockersMovable || blocksToEject.length === 0 || blocksToEject.length > 2) continue;
 
-              // Cuba pindahkan blok kelas lain ke slot lain yang lapang
-              if (tryRelocateBlockInClass(otherCls, d, otherBlk.startP, otherBlk.size, otherBlk.cell, otherBlk.subj, d, blkStartMin, blkEndMin)) {
-                // Semak semula jika semua guru tk kini lapang pada (d, p..p+blockSize-1)
+              const moves = [];
+              let ejectedAll = true;
+              for (const item of blocksToEject) {
+                const mv = tryRelocateBlockInClass(item.cls, d, item.blk.startP, item.blk.size, item.blk.cell, item.blk.subj, d, blkStartMin, blkEndMin);
+                if (!mv) { ejectedAll = false; break; }
+                moves.push(mv);
+              }
+              if (ejectedAll) {
                 let nowFree = true;
                 for (let k = 0; k < blockSize; k++) {
                   const iv = getIv(tk.cls, d, p + k);
@@ -3892,20 +3882,21 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
                   return true;
                 }
               }
+              rollbackMoves(moves);
             }
           }
 
-          // 5B: Same-Class Swap Repair (sokong 1-waktu & 2-waktu)
+          // 5B: Same-Class Multi-Block Evacuation (sokong 1, 2 & 3-waktu berdekatan dengan rollback atomik)
           for (let d2 = 0; d2 < 5; d2++) {
-            if (isSinglePeriodDailySubject(tkSubj) && countSubjectOnDay(d2, tk.classId, tk.subjectId) >= 1) continue;
+            const curDayCnt2 = countSubjectOnDay(d2, tk.classId, tk.subjectId);
+            if (requireFreshDay && curDayCnt2 > 0) continue;
+            if (isSinglePeriodDailySubject(tkSubj) && curDayCnt2 >= 1) continue;
             if (avoidId && countSubjectOnDay(d2, tk.classId, avoidId) > 0) continue;
-            if (blockSize >= 2 && countSubjectOnDay(d2, tk.classId, tk.subjectId) > 0) continue;
+            if (blockSize >= 2 && curDayCnt2 > 0) continue;
             const pCount2 = cfg.periodsPerDay[d2] || 0;
-            const maxHalf2 = Math.max(cfg.recessAfter, pCount2 - cfg.recessAfter);
 
             for (let p2 = 0; p2 <= pCount2 - blockSize; p2++) {
-              if (blockSize >= 2 && blockSize <= maxHalf2 && p2 < cfg.recessAfter && (p2 + blockSize) > cfg.recessAfter) continue;
-              // Semak jika guru tk lapang di (d2, p2..p2+blockSize-1) dan slot itu boleh diduduki tk
+              if (blockSize >= 2 && p2 < cfg.recessAfter && (p2 + blockSize) > cfg.recessAfter) continue;
               let tkFitsHere = true;
               for (let k = 0; k < blockSize; k++) {
                 const iv2 = getIv(tk.cls, d2, p2 + k);
@@ -3917,22 +3908,29 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
               }
               if (!tkFitsHere) continue;
 
-              // Kumpulkan semua sel sedia ada di (d2, p2..p2+blockSize-1) — mesti 1 blok bergerak tunggal (atau 1 sel + 1 kosong)
-              const occIndices = [];
+              // Kumpulkan semua blok berlainan yang menduduki p2..p2+blockSize-1
+              const occBlocksMap = new Map();
+              let canEvacuateAll = true;
               for (let k = 0; k < blockSize; k++) {
-                if (getNew(d2, p2 + k, tk.classId)) occIndices.push(p2 + k);
+                const occCell = getNew(d2, p2 + k, tk.classId);
+                if (!occCell) continue;
+                const b = getContiguousBlock(tk.cls, d2, p2 + k);
+                if (!b) { canEvacuateAll = false; break; }
+                occBlocksMap.set(b.startP, b);
               }
-              if (occIndices.length === 0) continue;
-              const firstBlk = getContiguousBlock(tk.cls, d2, occIndices[0]);
-              if (!firstBlk) continue;
-              // Pastikan semua sel diduduki tergolong dalam blok tunggal ini
-              const coveredByFirst = occIndices.every(idx => idx >= firstBlk.startP && idx < firstBlk.startP + firstBlk.size);
-              if (!coveredByFirst) continue;
+              const occBlocks = [...occBlocksMap.values()].sort((a, b) => (a.isStrict ? 1 : 0) - (b.isStrict ? 1 : 0));
+              if (!canEvacuateAll || occBlocks.length === 0 || occBlocks.length > 3) continue;
 
               const fIvStart = getIv(tk.cls, d2, p2).startMin;
               const fIvEnd = getIv(tk.cls, d2, p2 + blockSize - 1).endMin;
-              if (tryRelocateBlockInClass(tk.cls, d2, firstBlk.startP, firstBlk.size, firstBlk.cell, firstBlk.subj, d2, fIvStart, fIvEnd)) {
-                // Pastikan semua petak p2..p2+blockSize-1 kini kosong
+              const moves = [];
+              let movedAll = true;
+              for (const b of occBlocks) {
+                const mv = tryRelocateBlockInClass(tk.cls, d2, b.startP, b.size, b.cell, b.subj, d2, fIvStart, fIvEnd);
+                if (!mv) { movedAll = false; break; }
+                moves.push(mv);
+              }
+              if (movedAll) {
                 let allEmpty = true;
                 for (let k = 0; k < blockSize; k++) {
                   if (getNew(d2, p2 + k, tk.classId)) { allEmpty = false; break; }
@@ -3947,45 +3945,380 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
                   return true;
                 }
               }
+              rollbackMoves(moves);
             }
           }
           return false;
         };
 
-        // Jalankan pembaikan untuk baki blok corak dahulu, kemudian baki subjek lain
-        tasks.forEach(tk => {
+
+        // =========================================================================
+        // SENI BINA 2-PERINGKAT KETAT (TWO-TIER STRICT PRIORITY)
+        // Peringkat 1: SEMUA subjek yang mempunyai corak ditetapkan pentadbir (cth 3+2+2, 2+2+2, 2, 2+1, dll.)
+        //              + subjek wajib (PJ sebelum rehat, PI/PM selari) ditempatkan & dibaiki TERLEBIH DAHULU
+        //              ketika jadual masih lapang (sebelum sebarang subjek mod Auto mengisi ruang).
+        // Peringkat 2: Subjek mod Auto (fleksibel berdekatan atau berpisah) ditempatkan pada baki ruang.
+        // =========================================================================
+        const isPriorityStrictTask = (tk) => {
+          const sObj = getSubject(tk.subjectId);
+          return Boolean(tk.isStrictPattern || isMustBeforeRecessSubject(sObj) || isDoubleBlockThreeDaySubject(sObj) || tk.parallelSubjectId);
+        };
+        const strictTasks = tasks.filter(isPriorityStrictTask);
+        const autoTasks = tasks.filter(tk => !isPriorityStrictTask(tk));
+
+        // PERINGKAT 1A: Tempatkan SEMUA blok subjek ditetapkan pentadbir (blok terbesar dahulu)
+        strictTasks.forEach(tk => {
           const sObj = getSubject(tk.subjectId);
           const mode = sObj?.code === 'TSM' ? 'extended' : 'regular';
-          if (tk.patternBlocks && tk.patternBlocks.length > 0 && tk.remaining > 0) {
-            (tk.unplacedPatternBlocks || []).forEach(blk => {
+          if (tk.isStrictPattern) {
+            const unplacedBlks = [];
+            tk.patternBlocks.forEach(blk => {
               if (tk.remaining >= blk) {
-                if (repairTaskBlock(tk, blk)) {
-                  if (patternViolations > 0) patternViolations--;
-                }
+                const ok = placeBlock(tk, blk, blk, true, mode, true) || placeBlock(tk, blk, blk, false, mode, true);
+                if (!ok) unplacedBlks.push(blk);
               }
             });
-            while (tk.remaining > 0) {
-              if (!placeBlock(tk, 1, 3, false, mode) && !repairTaskBlock(tk, 1) && !placeBlock(tk, 1, 8, false, mode)) break;
-            }
+            tk.unplacedPatternBlocks = unplacedBlks;
             return;
           }
-          if (isDoubleBlockThreeDaySubject(sObj) && tk.remaining >= 2) {
-            let tries = 0;
-            while (tk.remaining >= 2 && tries < 6) {
-              tries++;
-              if (!repairTaskBlock(tk, 2)) break;
-            }
+          if (isSinglePeriodDailySubject(sObj)) {
+            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, true, 'regular')) break; }
+            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, false, 'regular')) break; }
+            return;
           }
+          if (isDoubleBlockThreeDaySubject(sObj)) {
+            const doubleCount = Math.floor(tk.remaining / 2);
+            for (let i = 0; i < doubleCount; i++) {
+              if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'regular', true);
+            }
+            if (tk.remaining === 1) placeBlock(tk, 1, 2, true, 'regular');
+            return;
+          }
+          // Subjek selari tanpa corak eksplisit
+          while (tk.remaining >= 2) { if (!placeBlock(tk, 2, 2, true, mode, true)) break; }
+          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 2, true, mode)) break; }
+        });
+
+        // PERINGKAT 1B: Baiki SEGERA sebarang blok corak pentadbir yang belum muat (SEBELUM subjek Auto masuk!)
+        for (let sPass = 0; sPass < 3; sPass++) {
+          let strictProgress = false;
+          strictTasks.forEach(tk => {
+            if (tk.remaining <= 0) return;
+            const sObj = getSubject(tk.subjectId);
+            const mode = sObj?.code === 'TSM' ? 'extended' : 'regular';
+            if (tk.isStrictPattern) {
+              const remBlks = [];
+              (tk.unplacedPatternBlocks || []).forEach(blk => {
+                if (tk.remaining >= blk) {
+                  const placed = placeBlock(tk, blk, blk, false, mode, true) || repairTaskBlock(tk, blk, true);
+                  if (placed) strictProgress = true;
+                  else remBlks.push(blk);
+                }
+              });
+              tk.unplacedPatternBlocks = remBlks;
+              return;
+            }
+            if (isDoubleBlockThreeDaySubject(sObj) && tk.remaining >= 2) {
+              while (tk.remaining >= 2) {
+                if (repairTaskBlock(tk, 2, true)) strictProgress = true;
+                else break;
+              }
+            }
+            while (tk.remaining > 0) {
+              if (repairTaskBlock(tk, 1, isSinglePeriodDailySubject(sObj))) strictProgress = true;
+              else break;
+            }
+          });
+          if (!strictProgress) break;
+        }
+
+        // PERINGKAT 2A: Tempatkan subjek mod Auto (fleksibel berdekatan atau berpisah) pada baki slot
+        autoTasks.forEach(tk => {
+          const sObj = getSubject(tk.subjectId);
+          if (sObj?.code === 'TSM') {
+            if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'extended', true);
+            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 2, true, 'extended')) break; }
+            return;
+          }
+          if (isSinglePeriodDailySubject(sObj)) {
+            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, true, 'regular')) break; }
+            while (tk.remaining > 0) { if (!placeBlock(tk, 1, 1, false, 'regular')) break; }
+            return;
+          }
+          const doubleCount = tk.remaining >= 8 ? 3 : (tk.remaining >= 4 ? 2 : (tk.remaining >= 2 ? 1 : 0));
+          for (let i = 0; i < doubleCount; i++) {
+            if (tk.remaining >= 2) placeBlock(tk, 2, 2, true, 'regular', true);
+          }
+          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 2, true, 'regular')) break; }
+          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 3, true, 'regular')) break; }
+          while (tk.remaining > 0) { if (!placeBlock(tk, 1, 6, false, 'regular')) break; }
+        });
+
+        // PERINGKAT 2B: Pembaikan akhir untuk baki Auto & fallback terakhir jika kapasiti guru terlalu padat
+        autoTasks.forEach(tk => {
           let tries = 0;
           while (tk.remaining > 0 && tries < 18) {
             tries++;
-            if (!repairTaskBlock(tk, 1)) break;
+            if (!repairTaskBlock(tk, 1, false)) break;
+          }
+        });
+        strictTasks.forEach(tk => {
+          if (tk.remaining <= 0) return;
+          const sObj = getSubject(tk.subjectId);
+          const mode = sObj?.code === 'TSM' ? 'extended' : 'regular';
+          if (tk.isStrictPattern) {
+            (tk.unplacedPatternBlocks || []).forEach(blk => {
+              if (tk.remaining >= blk) {
+                placeBlock(tk, blk, blk, false, mode, true) || repairTaskBlock(tk, blk, true) ||
+                placeBlock(tk, blk, blk + 2, false, mode, false) || repairTaskBlock(tk, blk, false);
+              }
+            });
+            while (tk.remaining > 0) {
+              if (!placeBlock(tk, 1, 3, false, mode) && !repairTaskBlock(tk, 1, false) && !placeBlock(tk, 1, 8, false, mode)) break;
+            }
+          } else {
+            while (tk.remaining > 0) {
+              if (!repairTaskBlock(tk, 1, false) && !placeBlock(tk, 1, 6, false, mode)) break;
+            }
           }
         });
 
+        // Fasa 5C: Penggabungan & Tukar Ganti Terus (Direct Swap Consolidation) untuk Corak Ketat (cth 2+2+2, 3+2+2)
+        // Berfungsi walaupun kelas 100% penuh (0 slot kosong) dengan menukar sel jiran bagi menyatukan blok 1+1 -> 2 atau 2+1 -> 3
+        const canSwapTwoCellsInClass = (cls, dA, pA, dB, pB) => {
+          if (dA === dB && pA === pB) return false;
+          const cellA = getNew(dA, pA, cls.id);
+          const cellB = getNew(dB, pB, cls.id);
+          if (!cellA && !cellB) return false;
+          if (cellA && !isCellMovable(cls, dA, pA, cellA)) return false;
+          if (cellB && !isCellMovable(cls, dB, pB, cellB)) return false;
+          if (cellA && cellB && cellA.subjectId === cellB.subjectId) return false;
+
+          const cfg = getClassTimeConfig(cls);
+          const ivA = getIv(cls, dA, pA);
+          const ivB = getIv(cls, dB, pB);
+          if (!ivA || !ivB) return false;
+
+          const subjA = cellA ? getSubject(cellA.subjectId) : null;
+          const subjB = cellB ? getSubject(cellB.subjectId) : null;
+
+          // Semak kekangan slot bagi cellA di posisi B dan cellB di posisi A
+          if (cellA) {
+            if (!isSlotAllowedForAutoSubject(cls, dB, pB, ivB, subjA)) return false;
+            if (subjA?.code === 'TSM' && !isExtendedSlot(ivB)) return false;
+            if (subjA?.code !== 'TSM' && isExtendedSlot(ivB) && !isKokuPetangWedT2ExtSlot(cls, dB, pB, ivB)) return false;
+            if (isMustBeforeRecessSubject(subjA) && pB >= cfg.recessAfter) return false;
+            if (isSinglePeriodDailySubject(subjA) && dA !== dB && countSubjectOnDay(dB, cls.id, cellA.subjectId) >= 1) return false;
+            const avA = getAvoidSameDaySubjectId(subjA);
+            if (avA && dA !== dB && countSubjectOnDay(dB, cls.id, avA) > 0) return false;
+          }
+          if (cellB) {
+            if (!isSlotAllowedForAutoSubject(cls, dA, pA, ivA, subjB)) return false;
+            if (subjB?.code === 'TSM' && !isExtendedSlot(ivA)) return false;
+            if (subjB?.code !== 'TSM' && isExtendedSlot(ivA) && !isKokuPetangWedT2ExtSlot(cls, dA, pA, ivA)) return false;
+            if (isMustBeforeRecessSubject(subjB) && pA >= cfg.recessAfter) return false;
+            if (isSinglePeriodDailySubject(subjB) && dA !== dB && countSubjectOnDay(dA, cls.id, cellB.subjectId) >= 1) return false;
+            const avB = getAvoidSameDaySubjectId(subjB);
+            if (avB && dA !== dB && countSubjectOnDay(dA, cls.id, avB) > 0) return false;
+            // Jangan pecahkan blok berdekatan subjek corak ketat yang lain (cellB)
+            const patB = getSubjectPatternForClass(subjB, cls);
+            if (isDoubleBlockThreeDaySubject(subjB) || (patB && patB.some(x => x >= 2))) {
+              // Hanya benarkan pindah cellB jika cellB sendiri adalah sel tunggal terpencil (bukan sebahagian blok >=2)
+              const pCntB = cfg.periodsPerDay[dB] || 0;
+              const adjLeft = pB > 0 && pB !== cfg.recessAfter && getNew(dB, pB - 1, cls.id)?.subjectId === cellB.subjectId;
+              const adjRight = (pB + 1) < pCntB && (pB + 1) !== cfg.recessAfter && getNew(dB, pB + 1, cls.id)?.subjectId === cellB.subjectId;
+              if (adjLeft || adjRight) return false;
+            }
+          }
+
+          // Uji sementara ketersediaan guru selepas keluarkan kedua-dua sel
+          const tidsA = cellA ? getCellTeacherIds(cellA) : [];
+          const tidsB = cellB ? getCellTeacherIds(cellB) : [];
+          if (cellA) tidsA.forEach(tid => removeTeacherIv(dA, tid, ivA.startMin, ivA.endMin, cls.id));
+          if (cellB) tidsB.forEach(tid => removeTeacherIv(dB, tid, ivB.startMin, ivB.endMin, cls.id));
+
+          let ok = true;
+          if (cellA && tidsA.some(tid => teacherBusyAtIv(dB, tid, ivB.startMin, ivB.endMin))) ok = false;
+          if (ok && cellB && tidsB.some(tid => teacherBusyAtIv(dA, tid, ivA.startMin, ivA.endMin))) ok = false;
+
+          // Pulihkan sementara
+          if (cellA) tidsA.forEach(tid => addTeacherIv(dA, tid, ivA.startMin, ivA.endMin, cls.id));
+          if (cellB) tidsB.forEach(tid => addTeacherIv(dB, tid, ivB.startMin, ivB.endMin, cls.id));
+          return ok;
+        };
+
+        const executeSwapTwoCellsInClass = (cls, dA, pA, dB, pB) => {
+          const cellA = getNew(dA, pA, cls.id);
+          const cellB = getNew(dB, pB, cls.id);
+          const ivA = getIv(cls, dA, pA);
+          const ivB = getIv(cls, dB, pB);
+          const tidsA = cellA ? getCellTeacherIds(cellA) : [];
+          const tidsB = cellB ? getCellTeacherIds(cellB) : [];
+          if (cellA) tidsA.forEach(tid => removeTeacherIv(dA, tid, ivA.startMin, ivA.endMin, cls.id));
+          if (cellB) tidsB.forEach(tid => removeTeacherIv(dB, tid, ivB.startMin, ivB.endMin, cls.id));
+          setNew(dA, pA, cls.id, cellB || null);
+          setNew(dB, pB, cls.id, cellA || null);
+          if (cellA) tidsA.forEach(tid => addTeacherIv(dB, tid, ivB.startMin, ivB.endMin, cls.id));
+          if (cellB) tidsB.forEach(tid => addTeacherIv(dA, tid, ivA.startMin, ivA.endMin, cls.id));
+        };
+
+        for (let cPass = 0; cPass < 3; cPass++) {
+          let anyImproved = false;
+          state.classes.forEach(cls => {
+            const cfg = getClassTimeConfig(cls);
+            state.subjects.forEach(subj => {
+              if (isParallelChildSubject(subj)) return;
+              const pat = getSubjectPatternForClass(subj, cls);
+              if (!pat || !pat.length) return;
+              const expectedDist = [...pat].sort((a, b) => b - a);
+              const maxBlkWanted = expectedDist[0];
+
+              const getSubjDayMap = () => {
+                const lists = [[], [], [], [], []];
+                for (let d = 0; d < 5; d++) {
+                  const pCnt = cfg.periodsPerDay[d] || 0;
+                  for (let p = 0; p < pCnt; p++) {
+                    if (getNew(d, p, cls.id)?.subjectId === subj.id) lists[d].push(p);
+                  }
+                }
+                return lists;
+              };
+
+              let lists = getSubjDayMap();
+              let actualDist = lists.map(l => l.length).filter(x => x > 0).sort((a, b) => b - a);
+              let allContig = lists.every(l => isDayPeriodsContiguous(l, cfg.recessAfter));
+              if (actualDist.join('+') === expectedDist.join('+') && allContig) return;
+
+              // Kes 1: Subjek sama pada hari sama tetapi terpisah -> rapatkan dengan menukar sel di sebelah
+              for (let d = 0; d < 5; d++) {
+                if (lists[d].length >= 2 && !isDayPeriodsContiguous(lists[d], cfg.recessAfter)) {
+                  const anchor = lists[d][0];
+                  const stray = lists[d][lists[d].length - 1];
+                  const pCnt = cfg.periodsPerDay[d] || 0;
+                  const neighbors = [anchor + 1, anchor - 1].filter(np =>
+                    np >= 0 && np < pCnt &&
+                    !(Math.min(anchor, np) < cfg.recessAfter && Math.max(anchor, np) >= cfg.recessAfter) &&
+                    getNew(d, np, cls.id)?.subjectId !== subj.id
+                  );
+                  for (const np of neighbors) {
+                    if (canSwapTwoCellsInClass(cls, d, stray, d, np)) {
+                      executeSwapTwoCellsInClass(cls, d, stray, d, np);
+                      anyImproved = true;
+                      lists = getSubjDayMap();
+                      break;
+                    }
+                  }
+                }
+              }
+
+              // Kes 2: Terlalu banyak hari (cth 2+2+1+1 untuk sasaran 2+2+2, atau 2+2+2+1 untuk sasaran 3+2+2)
+              // Satukan sel tunggal (stray 1) ke sebelah blok pada hari lain
+              lists = getSubjDayMap();
+              actualDist = lists.map(l => l.length).filter(x => x > 0).sort((a, b) => b - a);
+              if (actualDist.length > expectedDist.length) {
+                const strayDays = [];
+                for (let d = 0; d < 5; d++) {
+                  if (lists[d].length === 1) strayDays.push(d);
+                }
+                for (const dStray of strayDays) {
+                  const pStray = lists[dStray][0];
+                  if (pStray === undefined) continue;
+                  // Cari hari sasaran yang sudah ada 1 atau 2 waktu subjek ini (di bawah maxBlkWanted)
+                  let merged = false;
+                  for (let dTgt = 0; dTgt < 5 && !merged; dTgt++) {
+                    if (dTgt === dStray) continue;
+                    const tgtPs = lists[dTgt];
+                    if (tgtPs.length === 0 || tgtPs.length >= maxBlkWanted) continue;
+                    const pCntT = cfg.periodsPerDay[dTgt] || 0;
+                    const firstP = tgtPs[0];
+                    const lastP = tgtPs[tgtPs.length - 1];
+                    const candNeighbors = [lastP + 1, firstP - 1].filter(np =>
+                      np >= 0 && np < pCntT &&
+                      !(Math.min(firstP, np) < cfg.recessAfter && Math.max(lastP, np) >= cfg.recessAfter) &&
+                      getNew(dTgt, np, cls.id)?.subjectId !== subj.id
+                    );
+                    for (const np of candNeighbors) {
+                      if (canSwapTwoCellsInClass(cls, dStray, pStray, dTgt, np)) {
+                        executeSwapTwoCellsInClass(cls, dStray, pStray, dTgt, np);
+                        anyImproved = true;
+                        merged = true;
+                        lists = getSubjDayMap();
+                        break;
+                      }
+                    }
+                  }
+                  if (merged) break;
+                }
+              }
+
+              // Kes 3: Dua hari mempunyai 1 waktu terpencil (cth 2+2+1+1) -> cari mana-mana hari lapang (0 waktu subjek ini)
+              // yang mempunyai 2 slot bersebelahan dan tukar kedua-duanya serentak!
+              lists = getSubjDayMap();
+              actualDist = lists.map(l => l.length).filter(x => x > 0).sort((a, b) => b - a);
+              if (actualDist.length > expectedDist.length) {
+                const straySingles = [];
+                for (let d = 0; d < 5; d++) {
+                  if (lists[d].length === 1) straySingles.push({ d, p: lists[d][0] });
+                }
+                if (straySingles.length >= 2) {
+                  const s1 = straySingles[0];
+                  const s2 = straySingles[1];
+                  let twinDone = false;
+                  for (let dFree = 0; dFree < 5 && !twinDone; dFree++) {
+                    if (lists[dFree].length > 0) continue;
+                    const pCntF = cfg.periodsPerDay[dFree] || 0;
+                    for (let pF = 0; pF <= pCntF - 2 && !twinDone; pF++) {
+                      if (pF < cfg.recessAfter && (pF + 2) > cfg.recessAfter) continue;
+                      if (canSwapTwoCellsInClass(cls, s1.d, s1.p, dFree, pF)) {
+                        executeSwapTwoCellsInClass(cls, s1.d, s1.p, dFree, pF);
+                        if (canSwapTwoCellsInClass(cls, s2.d, s2.p, dFree, pF + 1)) {
+                          executeSwapTwoCellsInClass(cls, s2.d, s2.p, dFree, pF + 1);
+                          anyImproved = true;
+                          twinDone = true;
+                        } else {
+                          // Rollback swap pertama
+                          executeSwapTwoCellsInClass(cls, s1.d, s1.p, dFree, pF);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            });
+          });
+          if (!anyImproved) break;
+        }
+
         tasks.forEach(tk => { unplacedCount += tk.remaining; });
 
-        // Kira penalti lembut: keletihan guru (>=5 berturut), ketidakseimbangan beban harian, subjek teras terlalu lewat
+        // Audit tepat pelanggaran corak & kesambungan blok berdekatan dalam percubaan ini
+        let patternViolations = 0;
+        state.classes.forEach(cls => {
+          const cfg = getClassTimeConfig(cls);
+          const sDayPeriods = {};
+          for (let d = 0; d < 5; d++) {
+            const pCount = cfg.periodsPerDay[d] || 0;
+            for (let p = 0; p < pCount; p++) {
+              const cell = getNew(d, p, cls.id);
+              if (!cell) continue;
+              if (!sDayPeriods[cell.subjectId]) sDayPeriods[cell.subjectId] = [[], [], [], [], []];
+              sDayPeriods[cell.subjectId][d].push(p);
+            }
+          }
+          state.subjects.forEach(subj => {
+            if (isParallelChildSubject(subj)) return;
+            const pat = getSubjectPatternForClass(subj, cls);
+            if (!pat || !pat.length) return;
+            const lists = sDayPeriods[subj.id] || [[], [], [], [], []];
+            const actualDist = lists.map(l => l.length).filter(x => x > 0).sort((a, b) => b - a);
+            const expectedDist = [...pat].sort((a, b) => b - a);
+            if (actualDist.join('+') !== expectedDist.join('+')) patternViolations += 2;
+            const allContig = lists.every(l => isDayPeriodsContiguous(l, cfg.recessAfter));
+            if (!allContig) patternViolations += 3;
+          });
+        });
+
+        // Kira penalti lembut: keletihan guru (>=5 berturut), ketidakseimbangan beban harian
         let softPenalty = 0;
         state.teachers.forEach(t => {
           const dLoads = [];
@@ -4007,14 +4340,14 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           if (maxL - minL >= 4) softPenalty += (maxL - minL) * 12;
         });
 
-        const attemptScore = unplacedCount * 100000 + patternViolations * 2000 + softPenalty;
+        const attemptScore = unplacedCount * 100000 + patternViolations * 50000 + softPenalty;
         if (attemptScore < bestScore) {
           bestScore = attemptScore;
           bestUnplaced = unplacedCount;
           bestPatternViol = patternViolations;
           bestSched = newSched;
         }
-        if (bestUnplaced === 0 && bestPatternViol === 0 && softPenalty <= 20) break;
+        if (bestUnplaced === 0 && bestPatternViol === 0 && softPenalty <= 15) break;
       }
 
       state.schedule = bestSched || {};
@@ -4024,11 +4357,11 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
       if (!silent) {
         const diag = runScheduleDiagnostics(state.schedule);
         if (diag.totalUnplaced === 0 && diag.clashesCount === 0 && diag.patternMismatches.length === 0) {
-          showToast(`Auto Generate Pakar berjaya! Skor Kualiti ${diag.qualityScore}% • 0 pertindihan • Semua subjek & corak hari dipatuhi.`, 'success');
+          showToast(`Auto Generate Pakar berjaya! Skor Kualiti ${diag.qualityScore}% • 0 pertindihan • Semua blok berdekatan & corak hari dipatuhi.`, 'success');
         } else if (diag.clashesCount === 0) {
           const msgParts = [`Skor ${diag.qualityScore}% (0 pertindihan)`];
           if (diag.totalUnplaced > 0) msgParts.push(`${formatNum(diag.totalUnplaced)} waktu belum muat`);
-          if (diag.patternMismatches.length > 0) msgParts.push(`${diag.patternMismatches.length} corak hari longgar`);
+          if (diag.patternMismatches.length > 0) msgParts.push(`${diag.patternMismatches.length} corak/blok longgar`);
           showToast(`Auto Generate selesai: ${msgParts.join(' • ')}. Rujuk panel Diagnostik di Jadual Induk.`, 'warning');
         } else {
           showToast(`Auto Generate selesai dengan ${diag.clashesCount} pertindihan.`, 'error');
@@ -6256,61 +6589,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
       if (typeof lucide !== 'undefined') lucide.createIcons();
     }
 
-    /* ======================== INIT & EVENT LISTENERS ======================== */
-    function initApp() {
-      loadState();
-      idbRestoreIfNeeded();
-
-      document.querySelectorAll('.main-tab').forEach(btn => {
-        btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-      });
-      document.querySelectorAll('.urus-tab').forEach(btn => {
-        btn.addEventListener('click', () => switchUrusSubtab(btn.dataset.subtab));
-      });
-      document.querySelectorAll('.sfilter-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          ui.subjectFilter = btn.dataset.sfilter;
-          renderManageView();
-        });
-      });
-
-      document.getElementById('btnHeaderSchoolLogo').addEventListener('click', () => {
-        document.getElementById('inputSchoolLogo').click();
-      });
-      document.getElementById('inputSchoolLogo').addEventListener('change', e => {
-        const f = e.target.files?.[0];
-        if (f) handleSchoolLogoUpload(f);
-        e.target.value = '';
-      });
-      document.getElementById('btnRemoveHeaderLogo').addEventListener('click', e => {
-        e.stopPropagation();
-        state.schoolLogo = '';
-        saveState(false);
-        renderSchoolLogoUi();
-        showToast('Logo sekolah dipadam.', 'info');
-      });
-      document.getElementById('schoolNameInput').addEventListener('input', e => {
-        state.schoolName = e.target.value;
-        saveState(false);
-      });
-      document.getElementById('schoolNameInput').addEventListener('change', e => {
-        state.schoolName = e.target.value.trim() || 'SEKOLAH KEBANGSAAN';
-        saveState(false);
-      });
-
-      document.getElementById('btnGenerateFromSubjects').addEventListener('click', () => {
-        document.getElementById('btnAutoGenerate').click();
-      });
-      document.getElementById('btnAutoGenerate').addEventListener('click', () => {
-        openConfirm(
-          'Jana Jadual Automatik (Auto Generate)',
-          'Sistem akan menjana semula jadual Tahun 1 (KP2027/RPM termasuk PK 15m harian & Alam dan Manusia) dan Tahun 2–6 (KSSR) dengan 0 pertindihan jam guru. Teruskan?',
-          () => autoGenerateSchedule(false)
-        );
-      });
-
-      document.getElementById('btnSaveLocal').addEventListener('click', () => saveState(true));
-
       const PRINT_COLORS = {
         blue:    { bg: '#dbeafe', text: '#1e3a8a', bd: '#93c5fd' },
         indigo:  { bg: '#e0e7ff', text: '#312e81', bd: '#a5b4fc' },
@@ -6584,6 +6862,278 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
         const frame = document.getElementById('printPreviewFrame');
         frame.srcdoc = htmlDoc;
       }
+
+
+    /* ======================== MOD OFFLINE & SEGERAK GOOGLE SHEETS ======================== */
+    const APPS_SCRIPT_CODE = `const SHEET_NAME = 'PortalData';
+const CHUNK_SIZE = 45000;
+
+function doGet(e) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Tiada data jadual disimpan dalam Google Sheet lagi.' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
+  const raw = values.map(function(r) { return r[0]; }).join('');
+  return ContentService.createTextOutput(JSON.stringify({
+    ok: true,
+    updatedAt: sheet.getRange(1, 2).getValue() || '',
+    payload: raw
+  })).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  const body = JSON.parse((e.postData && e.postData.contents) || '{}');
+  const payload = body.payload || '';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(SHEET_NAME);
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, 2).setValues([['JadualPortalSync', new Date().toISOString()]]);
+  const rows = [];
+  for (let i = 0; i < payload.length; i += CHUNK_SIZE) {
+    rows.push([payload.slice(i, i + CHUNK_SIZE)]);
+  }
+  if (rows.length > 0) {
+    sheet.getRange(2, 1, rows.length, 1).setValues(rows);
+  }
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, chunks: rows.length }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+    function updateNetworkStatusBadge() {
+      const online = navigator.onLine;
+      const badge = document.getElementById('networkStatusBadge');
+      if (badge) {
+        badge.className = online
+          ? 'inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0'
+          : 'inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 shrink-0';
+        const hasPending = !!(typeof state !== 'undefined' && state && state.pendingOfflineSync);
+        badge.innerHTML = online
+          ? '<i data-lucide="wifi" class="w-3.5 h-3.5"></i><span>Online</span>'
+          : `<i data-lucide="wifi-off" class="w-3.5 h-3.5"></i><span>${hasPending ? 'Offline • Menunggu Segerak' : 'Offline (Lokal)'}</span>`;
+      }
+      const modalNet = document.getElementById('cloudModalNetStatus');
+      if (modalNet) {
+        modalNet.textContent = online ? 'Online — Sedia untuk Segerak' : 'Offline — Disimpan dalam Peranti';
+        modalNet.className = online ? 'text-sm font-bold text-emerald-700 mt-0.5' : 'text-sm font-bold text-amber-700 mt-0.5';
+      }
+      if (window.lucide) lucide.createIcons();
+    }
+
+    function openCloudSyncModal() {
+      if (!state.cloudSync) state.cloudSync = { webAppUrl: 'https://script.google.com/macros/s/AKfycbwkMRtITkrGEMwmx6oICnKHhChi87ozg2ba3HO5fSfMPNU9raNMWyFRpf8JnlpoPo5YNA/exec', lastSyncAt: '', autoSync: true };
+      document.getElementById('cloudWebAppUrl').value = state.cloudSync.webAppUrl || '';
+      document.getElementById('cloudModalLastSync').textContent = state.cloudSync.lastSyncAt || 'Belum pernah disegerakkan';
+      const chk = document.getElementById('chkAutoCloudSync');
+      if (chk) chk.checked = state.cloudSync.autoSync !== false;
+      document.getElementById('appsScriptSnippet').value = APPS_SCRIPT_CODE;
+      updateNetworkStatusBadge();
+      document.getElementById('modalCloudSync').classList.remove('hidden');
+    }
+
+    async function pushToGoogleSheet(silent = false) {
+      if (isCloudSyncing) return;
+      if (!navigator.onLine) {
+        if (!silent) showToast('Anda sedang Offline. Data kekal selamat dalam peranti — klik Push apabila ada internet.', 'warning');
+        return;
+      }
+      const inputEl = document.getElementById('cloudWebAppUrl');
+      const url = ((inputEl && inputEl.value) || state?.cloudSync?.webAppUrl || '').trim();
+      if (!url || !url.startsWith('https://')) {
+        if (!silent) showToast('Sila masukkan URL Web App Google Apps Script yang sah.', 'warning');
+        return;
+      }
+      state.cloudSync = state.cloudSync || {};
+      state.cloudSync.webAppUrl = url;
+      if (!state.lastModifiedAt) state.lastModifiedAt = Date.now();
+      state.isUserModified = true;
+      isCloudSyncing = true;
+      const btn = document.getElementById('btnCloudPush');
+      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ payload: JSON.stringify(state) })
+        });
+        const data = await res.json();
+        if (!data || !data.ok) throw new Error(data?.error || 'Gagal menyimpan ke Google Sheet');
+        state.cloudSync.lastSyncAt = new Date().toLocaleString('ms-MY');
+        state.pendingOfflineSync = false;
+        updateNetworkStatusBadge();
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+        idbSaveBackup(JSON.stringify(state));
+        const lbl = document.getElementById('cloudModalLastSync');
+        if (lbl) lbl.textContent = state.cloudSync.lastSyncAt;
+        showToast(silent ? 'Data disegerakkan automatik ke Google Sheet.' : 'Berjaya hantar & simpan jadual ke Google Sheet!', 'success');
+      } catch (err) {
+        if (!silent) showToast('Ralat segerak Push: ' + (err.message || 'Pastikan akses Web App diset kepada Anyone.'), 'error');
+      } finally {
+        isCloudSyncing = false;
+        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
+      }
+    }
+
+    async function pullFromGoogleSheet(silentAuto = false) {
+      if (isCloudSyncing) return;
+      if (!navigator.onLine) {
+        if (!silentAuto) showToast('Anda sedang Offline. Sambung internet untuk menarik data daripada Google Sheet.', 'warning');
+        return;
+      }
+      const inputEl = document.getElementById('cloudWebAppUrl');
+      const url = ((inputEl && inputEl.value) || state?.cloudSync?.webAppUrl || '').trim();
+      if (!url || !url.startsWith('https://')) {
+        if (!silentAuto) showToast('Sila masukkan URL Web App Google Apps Script yang sah.', 'warning');
+        return;
+      }
+      state.cloudSync = state.cloudSync || {};
+      state.cloudSync.webAppUrl = url;
+      isCloudSyncing = true;
+      const btn = document.getElementById('btnCloudPull');
+      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
+      try {
+        const sep = url.includes('?') ? '&' : '?';
+        const res = await fetch(`${url}${sep}action=load&t=${Date.now()}`);
+        const data = await res.json();
+        if (!data || !data.ok || !data.payload) throw new Error(data?.error || 'Tiada data sah dalam Google Sheet');
+        const parsed = JSON.parse(data.payload);
+        if (!parsed || !parsed.timeConfig?.year1 || !Array.isArray(parsed.teachers)) {
+          throw new Error('Format data dari Google Sheet tidak sah.');
+        }
+        const cloudTs = Number(parsed.lastModifiedAt || 0) || (data.updatedAt ? Date.parse(data.updatedAt) : 0) || 1;
+        const localTs = Number(state?.lastModifiedAt || 0);
+        // Dalam mod auto-pull semasa buka peranti baharu (tablet), tarik jika tempatan belum diubah atau cloud lebih baharu
+        if (silentAuto && state?.isUserModified && localTs >= cloudTs) {
+          return;
+        }
+        parsed.cloudSync = {
+          webAppUrl: url,
+          lastSyncAt: new Date().toLocaleString('ms-MY'),
+          autoSync: state?.cloudSync?.autoSync !== false
+        };
+        parsed.isUserModified = true;
+        parsed.lastModifiedAt = Math.max(cloudTs, Date.now() - 1000);
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed)); } catch (_) {}
+        idbSaveBackup(JSON.stringify(parsed));
+        state = parsed;
+        if (!state.relief) state.relief = {};
+        if (!state.teacherBlockedSlots) state.teacherBlockedSlots = {};
+        if (!state.combinedClasses) state.combinedClasses = [];
+        normalizeCombinedClasses();
+        document.getElementById('schoolNameInput').value = state.schoolName || '';
+        renderSchoolLogoUi();
+        renderAll();
+        const lbl = document.getElementById('cloudModalLastSync');
+        if (lbl) lbl.textContent = parsed.cloudSync.lastSyncAt;
+        showToast(silentAuto ? 'Data terkini dipulihkan automatik daripada Google Sheet!' : 'Data jadual berjaya ditarik daripada Google Sheet!', 'success');
+      } catch (err) {
+        if (!silentAuto) showToast('Ralat segerak Pull: ' + (err.message || 'Gagal membaca Google Sheet.'), 'error');
+      } finally {
+        isCloudSyncing = false;
+        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
+      }
+    }
+
+    function downloadPortableHtmlWithData() {
+      try {
+        state.isUserModified = true;
+        state.lastModifiedAt = Date.now();
+        saveState(false, false);
+        const cloneDoc = document.documentElement.cloneNode(true);
+        // Bersihkan elemen dinamik/modal sebelum simpan
+        cloneDoc.querySelectorAll('#modalEditCell, #modalTimeSettings, #modalExportImport, #modalReliefPick, #modalConfirm, #modalPrint, #modalCloudSync').forEach(m => m.classList.add('hidden'));
+        const toastC = cloneDoc.querySelector('#toastContainer');
+        if (toastC) toastC.innerHTML = '';
+        const printRoot = cloneDoc.querySelector('#directPrintRoot');
+        if (printRoot) printRoot.innerHTML = '';
+        const iframeEl = cloneDoc.querySelector('#printPreviewFrame');
+        if (iframeEl) iframeEl.removeAttribute('srcdoc');
+
+        // Benamkan semua data terkini ke dalam <script id="embedded-portal-state">
+        let emb = cloneDoc.querySelector('#embedded-portal-state');
+        if (!emb) {
+          emb = document.createElement('script');
+          emb.id = 'embedded-portal-state';
+          emb.type = 'application/json';
+          cloneDoc.querySelector('body').appendChild(emb);
+        }
+        emb.textContent = JSON.stringify(state).replace(/<\//g, '<\\/');
+
+        const fullHtml = '<!DOCTYPE html>\n' + cloneDoc.outerHTML;
+        const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `Portal_Jadual_Waktu_Dengan_Data_${new Date().toISOString().slice(0, 10)}.html`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        document.getElementById('modalExportImport')?.classList.add('hidden');
+        showToast('Fail Portal + Semua Data (.HTML) dimuat turun! Buka di mana-mana peranti tanpa hilang data.', 'success');
+      } catch (err) {
+        showToast('Gagal menjana fail portal mudah alih: ' + (err.message || err), 'error');
+      }
+    }
+
+
+    /* ======================== INIT & EVENT LISTENERS ======================== */
+    function initApp() {
+      loadState();
+      idbRestoreIfNeeded();
+
+      document.querySelectorAll('.main-tab').forEach(btn => {
+        btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+      });
+      document.querySelectorAll('.urus-tab').forEach(btn => {
+        btn.addEventListener('click', () => switchUrusSubtab(btn.dataset.subtab));
+      });
+      document.querySelectorAll('.sfilter-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          ui.subjectFilter = btn.dataset.sfilter;
+          renderManageView();
+        });
+      });
+
+      document.getElementById('btnHeaderSchoolLogo').addEventListener('click', () => {
+        document.getElementById('inputSchoolLogo').click();
+      });
+      document.getElementById('inputSchoolLogo').addEventListener('change', e => {
+        const f = e.target.files?.[0];
+        if (f) handleSchoolLogoUpload(f);
+        e.target.value = '';
+      });
+      document.getElementById('btnRemoveHeaderLogo').addEventListener('click', e => {
+        e.stopPropagation();
+        state.schoolLogo = '';
+        saveState(false);
+        renderSchoolLogoUi();
+        showToast('Logo sekolah dipadam.', 'info');
+      });
+      document.getElementById('schoolNameInput').addEventListener('input', e => {
+        state.schoolName = e.target.value;
+        saveState(false);
+      });
+      document.getElementById('schoolNameInput').addEventListener('change', e => {
+        state.schoolName = e.target.value.trim() || 'SEKOLAH KEBANGSAAN';
+        saveState(false);
+      });
+
+      document.getElementById('btnGenerateFromSubjects').addEventListener('click', () => {
+        document.getElementById('btnAutoGenerate').click();
+      });
+      document.getElementById('btnAutoGenerate').addEventListener('click', () => {
+        openConfirm(
+          'Jana Jadual Automatik (Auto Generate)',
+          'Sistem akan menjana semula jadual Tahun 1 (KP2027/RPM termasuk PK 15m harian & Alam dan Manusia) dan Tahun 2–6 (KSSR) dengan 0 pertindihan jam guru. Teruskan?',
+          () => autoGenerateSchedule(false)
+        );
+      });
+
+      document.getElementById('btnSaveLocal').addEventListener('click', () => saveState(true));
 
       document.getElementById('btnPrint').addEventListener('click', () => {
         const defaultModeMap = {
@@ -6982,221 +7532,6 @@ table { text-indent: 0; border-color: inherit; border-collapse: collapse; }
           : `Peraturan Gabung Kelas (${teacherIds.length} guru) ditambah! Klik Auto Generate untuk jana jadual.`, 'success');
       });
 
-
-    /* ======================== MOD OFFLINE & SEGERAK GOOGLE SHEETS ======================== */
-    const APPS_SCRIPT_CODE = `const SHEET_NAME = 'PortalData';
-const CHUNK_SIZE = 45000;
-
-function doGet(e) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(SHEET_NAME);
-  if (!sheet || sheet.getLastRow() < 2) {
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Tiada data jadual disimpan dalam Google Sheet lagi.' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
-  const raw = values.map(function(r) { return r[0]; }).join('');
-  return ContentService.createTextOutput(JSON.stringify({
-    ok: true,
-    updatedAt: sheet.getRange(1, 2).getValue() || '',
-    payload: raw
-  })).setMimeType(ContentService.MimeType.JSON);
-}
-
-function doPost(e) {
-  const body = JSON.parse((e.postData && e.postData.contents) || '{}');
-  const payload = body.payload || '';
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sheet = ss.getSheetByName(SHEET_NAME);
-  if (!sheet) sheet = ss.insertSheet(SHEET_NAME);
-  sheet.clearContents();
-  sheet.getRange(1, 1, 1, 2).setValues([['JadualPortalSync', new Date().toISOString()]]);
-  const rows = [];
-  for (let i = 0; i < payload.length; i += CHUNK_SIZE) {
-    rows.push([payload.slice(i, i + CHUNK_SIZE)]);
-  }
-  if (rows.length > 0) {
-    sheet.getRange(2, 1, rows.length, 1).setValues(rows);
-  }
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, chunks: rows.length }))
-    .setMimeType(ContentService.MimeType.JSON);
-}`;
-
-    function updateNetworkStatusBadge() {
-      const online = navigator.onLine;
-      const badge = document.getElementById('networkStatusBadge');
-      if (badge) {
-        badge.className = online
-          ? 'inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 shrink-0'
-          : 'inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 shrink-0';
-        const hasPending = !!(typeof state !== 'undefined' && state && state.pendingOfflineSync);
-        badge.innerHTML = online
-          ? '<i data-lucide="wifi" class="w-3.5 h-3.5"></i><span>Online</span>'
-          : `<i data-lucide="wifi-off" class="w-3.5 h-3.5"></i><span>${hasPending ? 'Offline • Menunggu Segerak' : 'Offline (Lokal)'}</span>`;
-      }
-      const modalNet = document.getElementById('cloudModalNetStatus');
-      if (modalNet) {
-        modalNet.textContent = online ? 'Online — Sedia untuk Segerak' : 'Offline — Disimpan dalam Peranti';
-        modalNet.className = online ? 'text-sm font-bold text-emerald-700 mt-0.5' : 'text-sm font-bold text-amber-700 mt-0.5';
-      }
-      if (window.lucide) lucide.createIcons();
-    }
-
-    function openCloudSyncModal() {
-      if (!state.cloudSync) state.cloudSync = { webAppUrl: 'https://script.google.com/macros/s/AKfycbwkMRtITkrGEMwmx6oICnKHhChi87ozg2ba3HO5fSfMPNU9raNMWyFRpf8JnlpoPo5YNA/exec', lastSyncAt: '', autoSync: true };
-      document.getElementById('cloudWebAppUrl').value = state.cloudSync.webAppUrl || '';
-      document.getElementById('cloudModalLastSync').textContent = state.cloudSync.lastSyncAt || 'Belum pernah disegerakkan';
-      const chk = document.getElementById('chkAutoCloudSync');
-      if (chk) chk.checked = state.cloudSync.autoSync !== false;
-      document.getElementById('appsScriptSnippet').value = APPS_SCRIPT_CODE;
-      updateNetworkStatusBadge();
-      document.getElementById('modalCloudSync').classList.remove('hidden');
-    }
-
-    async function pushToGoogleSheet(silent = false) {
-      if (isCloudSyncing) return;
-      if (!navigator.onLine) {
-        if (!silent) showToast('Anda sedang Offline. Data kekal selamat dalam peranti — klik Push apabila ada internet.', 'warning');
-        return;
-      }
-      const inputEl = document.getElementById('cloudWebAppUrl');
-      const url = ((inputEl && inputEl.value) || state?.cloudSync?.webAppUrl || '').trim();
-      if (!url || !url.startsWith('https://')) {
-        if (!silent) showToast('Sila masukkan URL Web App Google Apps Script yang sah.', 'warning');
-        return;
-      }
-      state.cloudSync = state.cloudSync || {};
-      state.cloudSync.webAppUrl = url;
-      if (!state.lastModifiedAt) state.lastModifiedAt = Date.now();
-      state.isUserModified = true;
-      isCloudSyncing = true;
-      const btn = document.getElementById('btnCloudPush');
-      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ payload: JSON.stringify(state) })
-        });
-        const data = await res.json();
-        if (!data || !data.ok) throw new Error(data?.error || 'Gagal menyimpan ke Google Sheet');
-        state.cloudSync.lastSyncAt = new Date().toLocaleString('ms-MY');
-        state.pendingOfflineSync = false;
-        updateNetworkStatusBadge();
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
-        idbSaveBackup(JSON.stringify(state));
-        const lbl = document.getElementById('cloudModalLastSync');
-        if (lbl) lbl.textContent = state.cloudSync.lastSyncAt;
-        showToast(silent ? 'Data disegerakkan automatik ke Google Sheet.' : 'Berjaya hantar & simpan jadual ke Google Sheet!', 'success');
-      } catch (err) {
-        if (!silent) showToast('Ralat segerak Push: ' + (err.message || 'Pastikan akses Web App diset kepada Anyone.'), 'error');
-      } finally {
-        isCloudSyncing = false;
-        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
-      }
-    }
-
-    async function pullFromGoogleSheet(silentAuto = false) {
-      if (isCloudSyncing) return;
-      if (!navigator.onLine) {
-        if (!silentAuto) showToast('Anda sedang Offline. Sambung internet untuk menarik data daripada Google Sheet.', 'warning');
-        return;
-      }
-      const inputEl = document.getElementById('cloudWebAppUrl');
-      const url = ((inputEl && inputEl.value) || state?.cloudSync?.webAppUrl || '').trim();
-      if (!url || !url.startsWith('https://')) {
-        if (!silentAuto) showToast('Sila masukkan URL Web App Google Apps Script yang sah.', 'warning');
-        return;
-      }
-      state.cloudSync = state.cloudSync || {};
-      state.cloudSync.webAppUrl = url;
-      isCloudSyncing = true;
-      const btn = document.getElementById('btnCloudPull');
-      if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
-      try {
-        const sep = url.includes('?') ? '&' : '?';
-        const res = await fetch(`${url}${sep}action=load&t=${Date.now()}`);
-        const data = await res.json();
-        if (!data || !data.ok || !data.payload) throw new Error(data?.error || 'Tiada data sah dalam Google Sheet');
-        const parsed = JSON.parse(data.payload);
-        if (!parsed || !parsed.timeConfig?.year1 || !Array.isArray(parsed.teachers)) {
-          throw new Error('Format data dari Google Sheet tidak sah.');
-        }
-        const cloudTs = Number(parsed.lastModifiedAt || 0) || (data.updatedAt ? Date.parse(data.updatedAt) : 0) || 1;
-        const localTs = Number(state?.lastModifiedAt || 0);
-        // Dalam mod auto-pull semasa buka peranti baharu (tablet), tarik jika tempatan belum diubah atau cloud lebih baharu
-        if (silentAuto && state?.isUserModified && localTs >= cloudTs) {
-          return;
-        }
-        parsed.cloudSync = {
-          webAppUrl: url,
-          lastSyncAt: new Date().toLocaleString('ms-MY'),
-          autoSync: state?.cloudSync?.autoSync !== false
-        };
-        parsed.isUserModified = true;
-        parsed.lastModifiedAt = Math.max(cloudTs, Date.now() - 1000);
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed)); } catch (_) {}
-        idbSaveBackup(JSON.stringify(parsed));
-        state = parsed;
-        if (!state.relief) state.relief = {};
-        if (!state.teacherBlockedSlots) state.teacherBlockedSlots = {};
-        if (!state.combinedClasses) state.combinedClasses = [];
-        normalizeCombinedClasses();
-        document.getElementById('schoolNameInput').value = state.schoolName || '';
-        renderSchoolLogoUi();
-        renderAll();
-        const lbl = document.getElementById('cloudModalLastSync');
-        if (lbl) lbl.textContent = parsed.cloudSync.lastSyncAt;
-        showToast(silentAuto ? 'Data terkini dipulihkan automatik daripada Google Sheet!' : 'Data jadual berjaya ditarik daripada Google Sheet!', 'success');
-      } catch (err) {
-        if (!silentAuto) showToast('Ralat segerak Pull: ' + (err.message || 'Gagal membaca Google Sheet.'), 'error');
-      } finally {
-        isCloudSyncing = false;
-        if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
-      }
-    }
-
-    function downloadPortableHtmlWithData() {
-      try {
-        state.isUserModified = true;
-        state.lastModifiedAt = Date.now();
-        saveState(false, false);
-        const cloneDoc = document.documentElement.cloneNode(true);
-        // Bersihkan elemen dinamik/modal sebelum simpan
-        cloneDoc.querySelectorAll('#modalEditCell, #modalTimeSettings, #modalExportImport, #modalReliefPick, #modalConfirm, #modalPrint, #modalCloudSync').forEach(m => m.classList.add('hidden'));
-        const toastC = cloneDoc.querySelector('#toastContainer');
-        if (toastC) toastC.innerHTML = '';
-        const printRoot = cloneDoc.querySelector('#directPrintRoot');
-        if (printRoot) printRoot.innerHTML = '';
-        const iframeEl = cloneDoc.querySelector('#printPreviewFrame');
-        if (iframeEl) iframeEl.removeAttribute('srcdoc');
-
-        // Benamkan semua data terkini ke dalam <script id="embedded-portal-state">
-        let emb = cloneDoc.querySelector('#embedded-portal-state');
-        if (!emb) {
-          emb = document.createElement('script');
-          emb.id = 'embedded-portal-state';
-          emb.type = 'application/json';
-          cloneDoc.querySelector('body').appendChild(emb);
-        }
-        emb.textContent = JSON.stringify(state).replace(/<\//g, '<\\/');
-
-        const fullHtml = '<!DOCTYPE html>\n' + cloneDoc.outerHTML;
-        const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Portal_Jadual_Waktu_Dengan_Data_${new Date().toISOString().slice(0, 10)}.html`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-        document.getElementById('modalExportImport')?.classList.add('hidden');
-        showToast('Fail Portal + Semua Data (.HTML) dimuat turun! Buka di mana-mana peranti tanpa hilang data.', 'success');
-      } catch (err) {
-        showToast('Gagal menjana fail portal mudah alih: ' + (err.message || err), 'error');
-      }
-    }
 
       // Mod Offline & Segerak Cloud Listeners
       updateNetworkStatusBadge();
